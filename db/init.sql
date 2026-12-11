@@ -1,10 +1,15 @@
 -- 教材用の架空データ（実在の組織・人物・製品とは無関係）
--- 構成の穴：アプリ接続ロールが SUPERUSER（侵入後にファイルの書き換え＝暗号化や削除ができる）
-CREATE ROLE portal_app WITH LOGIN SUPERUSER PASSWORD 'portal_app_demo_pass';
+-- 修正済み（solution）：最小権限ロール、パスワードのハッシュ化、不要アカウントの無効化
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- リモート接続（VPN）アカウント
--- 穴：退職者のアカウントと保守業者の共用アカウントが残り、パスワードは平文で保存されている
--- mfa_secret（TOTP の秘密鍵）は登録済みだが、ログイン時に検証されていない
+-- 層3：アプリ接続ロールは SUPERUSER にしない
+CREATE ROLE portal_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD 'portal_app_demo_pass';
+REVOKE ALL ON DATABASE lab_vpn FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_vpn TO portal_app;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO portal_app;
+
+-- 層1：パスワードは bcrypt（pgcrypto の crypt + gen_salt('bf')）で保存し、平文の列を持たない
 CREATE TABLE vpn_accounts (
     account_id      INTEGER PRIMARY KEY,
     username        TEXT NOT NULL UNIQUE,
@@ -12,16 +17,17 @@ CREATE TABLE vpn_accounts (
     group_name      TEXT NOT NULL,
     account_status  TEXT NOT NULL CHECK (account_status IN ('active', 'retired', 'disabled')),
     is_shared       BOOLEAN NOT NULL DEFAULT FALSE,
-    password_plain  TEXT NOT NULL,
+    password_hash   TEXT NOT NULL,
     mfa_secret      TEXT NOT NULL,
     note            TEXT
 );
 
-INSERT INTO vpn_accounts (account_id, username, display_name, group_name, account_status, is_shared, password_plain, mfa_secret, note) VALUES
-    (1, 'lab_yamada',        '山田 太郎',       'sales',  'active',  FALSE, 'Demo-Sales-2026!', 'LABYAMADATOTP234', '営業部'),
-    (2, 'lab_sato',          '佐藤 花子',       'hr',     'active',  FALSE, 'Demo-Hr-2026!',    'LABSATOHANAKO567', '総務人事部'),
-    (3, 'lab_former_suzuki', '鈴木 一郎',       'hr',     'retired', FALSE, 'Summer2024',       'LABSUZUKIRETIRED', '2025-03-31 退職（アカウント未削除）'),
-    (4, 'lab_vendor_maint',  '保守業者（共用）', 'vendor', 'active',  TRUE,  'vendor123',        'LABVENDORSHARED2', '機器保守用の共用アカウント');
+-- 層1：退職者のアカウントは退職のまま、共用アカウントは停止（disabled）にする
+INSERT INTO vpn_accounts (account_id, username, display_name, group_name, account_status, is_shared, password_hash, mfa_secret, note) VALUES
+    (1, 'lab_yamada',        '山田 太郎',       'sales',  'active',   FALSE, crypt('Demo-Sales-2026!', gen_salt('bf', 10)), 'LABYAMADATOTP234', '営業部'),
+    (2, 'lab_sato',          '佐藤 花子',       'hr',     'active',   FALSE, crypt('Demo-Hr-2026!',    gen_salt('bf', 10)), 'LABSATOHANAKO567', '総務人事部'),
+    (3, 'lab_former_suzuki', '鈴木 一郎',       'hr',     'retired',  FALSE, crypt('Summer2024',       gen_salt('bf', 10)), 'LABSUZUKIRETIRED', '2025-03-31 退職（ログイン不可）'),
+    (4, 'lab_vendor_maint',  '保守業者（共用）', 'vendor', 'disabled', TRUE,  crypt('vendor123',        gen_salt('bf', 10)), 'LABVENDORSHARED2', '共用アカウントは停止（個人ごとのアカウントへ移行）');
 
 CREATE TABLE vpn_sessions (
     session_id    BIGSERIAL PRIMARY KEY,
@@ -31,7 +37,6 @@ CREATE TABLE vpn_sessions (
     expires_at    TIMESTAMPTZ NOT NULL DEFAULT now() + interval '8 hours'
 );
 
--- 社内ファイルサーバー（共有フォルダ）を表で模したもの
 CREATE TABLE lab_shares (
     share_code  TEXT PRIMARY KEY,
     title       TEXT NOT NULL
@@ -42,7 +47,6 @@ INSERT INTO lab_shares (share_code, title) VALUES
     ('hr',      '人事共有（従業員・退職者）'),
     ('pricing', '価格情報');
 
--- 共有フォルダの利用許可。穴：表はあるがポータルが参照していない
 CREATE TABLE share_grants (
     account_id  INTEGER NOT NULL REFERENCES vpn_accounts(account_id),
     share_code  TEXT NOT NULL REFERENCES lab_shares(share_code),
@@ -51,8 +55,7 @@ CREATE TABLE share_grants (
 
 INSERT INTO share_grants (account_id, share_code) VALUES
     (1, 'sales'),
-    (2, 'hr'),
-    (3, 'hr');
+    (2, 'hr');
 
 CREATE TABLE internal_files (
     file_id     INTEGER PRIMARY KEY,
@@ -68,12 +71,37 @@ INSERT INTO internal_files (file_id, share_code, file_name, body) VALUES
     (202, 'hr',      'former_staff.csv',    '退職者,鈴木 一郎,1985-07-07,男性,東京都サンプル区4-5-6,090-0000-0013'),
     (301, 'pricing', 'price_list.csv',      '製品,DEMO-BOTTLE-A,単価,120,取引先,サンプル商事');
 
--- 認証ログ。穴：表はあるがログイン試行が一切記録されない
+-- 層2：TOTP リプレイ防止（RFC 6238 Section 5.2）とレート制限の状態管理
+CREATE TABLE vpn_totp_used (
+    account_id  INTEGER PRIMARY KEY REFERENCES vpn_accounts(account_id),
+    last_step   BIGINT NOT NULL
+);
+
+CREATE TABLE vpn_login_rate_limits (
+    bucket_key    TEXT PRIMARY KEY,
+    fail_count    INTEGER NOT NULL DEFAULT 0,
+    window_start  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 層4：認証ログ（パスワードとワンタイムコードは保存しない）
 CREATE TABLE vpn_auth_logs (
     log_id      BIGSERIAL PRIMARY KEY,
     username    TEXT,
     source_ip   TEXT,
-    result      TEXT NOT NULL,
+    result      TEXT NOT NULL CHECK (result IN ('success', 'failure')),
     reason      TEXT NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- 層3：アプリに要る権限だけを与える
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+GRANT SELECT (account_id, username, display_name, group_name, account_status, is_shared, password_hash, mfa_secret)
+    ON vpn_accounts TO portal_app;
+GRANT SELECT, INSERT ON vpn_sessions TO portal_app;
+GRANT USAGE ON SEQUENCE vpn_sessions_session_id_seq TO portal_app;
+GRANT SELECT ON lab_shares, share_grants, internal_files TO portal_app;
+GRANT SELECT, INSERT, UPDATE ON vpn_totp_used, vpn_login_rate_limits TO portal_app;
+-- 認証ログは追記だけ（読み取り・書き換え・削除は不可）
+GRANT INSERT (username, source_ip, result, reason) ON vpn_auth_logs TO portal_app;
+GRANT USAGE ON SEQUENCE vpn_auth_logs_log_id_seq TO portal_app;
